@@ -18,6 +18,7 @@ Client:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import ipaddress
 import json
 import logging
@@ -30,7 +31,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from pathlib import Path
 
@@ -66,6 +67,80 @@ BASE_CDP_PORT = 5100
 SAFE_SEED_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 RESERVED_SEEDS = {"__default__"}
 TRUSTED_WS_ORIGINS = {"devtools://devtools", "chrome-devtools://devtools"}
+
+# Optional shared-secret auth. Off by default (backward compatible): when unset,
+# the server behaves exactly as before and relies on the documented loopback
+# binding. When set, every HTTP/WebSocket request must present the token via the
+# `Authorization: Bearer <token>` header, the `X-Cloak-Token` header, or a
+# `?token=<token>` query parameter. This is defense-in-depth for operators who
+# expose the port beyond localhost (CDP grants full browser control).
+AUTH_TOKEN_ENV = "CLOAKSERVE_AUTH_TOKEN"
+
+
+def _configured_auth_token() -> str | None:
+    """Return the configured auth token, or None when auth is disabled."""
+    token = os.environ.get(AUTH_TOKEN_ENV, "")
+    return token or None
+
+
+def _request_auth_token(request: web.Request) -> str | None:
+    """Extract a caller-supplied token from headers or the query string."""
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        return auth[len("Bearer "):].strip()
+    header_token = request.headers.get("X-Cloak-Token")
+    if header_token:
+        return header_token.strip()
+    values = parse_qs(request.query_string, keep_blank_values=False).get("token")
+    if values:
+        return values[0]
+    return None
+
+
+@web.middleware
+async def auth_middleware(request: web.Request, handler):
+    """Enforce the shared-secret token when one is configured."""
+    expected = _configured_auth_token()
+    if expected is not None:
+        provided = _request_auth_token(request) or ""
+        if not hmac.compare_digest(provided, expected):
+            logger.warning("Rejected request to %s: missing/invalid auth token", request.path)
+            return web.json_response({"error": "Unauthorized"}, status=401)
+    return await handler(request)
+
+
+def _token_query_suffix(request: web.Request) -> str:
+    """Propagate a query-string token into rewritten CDP URLs.
+
+    When the caller authenticates via ``?token=`` (rather than a header), the
+    rewritten ``webSocketDebuggerUrl`` must carry the token so the follow-up
+    WebSocket upgrade also authenticates. Header-based callers get no suffix.
+    """
+    if _configured_auth_token() is None:
+        return ""
+    values = parse_qs(request.query_string, keep_blank_values=False).get("token")
+    if not values:
+        return ""
+    return f"?token={quote(values[0], safe='')}"
+
+
+def _redact_proxy(proxy: str | None) -> str | None:
+    """Mask inline credentials in a proxy URL before exposing it (status/logs)."""
+    if not proxy:
+        return proxy
+    try:
+        parsed = urlparse(proxy if "://" in proxy else f"//{proxy}")
+    except ValueError:
+        return "***"
+    if parsed.username is None and parsed.password is None:
+        return proxy
+    host = parsed.hostname or ""
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    if parsed.port is not None:
+        host = f"{host}:{parsed.port}"
+    scheme = f"{parsed.scheme}://" if parsed.scheme else ""
+    return f"{scheme}***@{host}"
 
 
 def _host_port_from_netloc(netloc: str, default_port: int) -> tuple[str, int] | None:
@@ -276,7 +351,7 @@ class ChromePool:
                             "Seed %s already running (port %d, tz=%s, locale=%s, proxy=%s) — "
                             "ignoring new params (first-launch wins)",
                             seed_key, proc.cdp_port,
-                            proc.timezone, proc.locale, proc.proxy,
+                            proc.timezone, proc.locale, _redact_proxy(proc.proxy),
                         )
                     return proc
                 # Dead — clean up
@@ -410,8 +485,10 @@ class ChromePool:
 # Query param parsing
 # ---------------------------------------------------------------------------
 
-# Params that need special handling (not simple --fingerprint-{name}= mapping)
-SPECIAL_PARAMS = {"fingerprint", "proxy", "geoip", "locale", "timezone"}
+# Params that need special handling (not simple --fingerprint-{name}= mapping).
+# "token" is the optional auth secret — consumed by auth_middleware, never a
+# fingerprint flag.
+SPECIAL_PARAMS = {"fingerprint", "proxy", "geoip", "locale", "timezone", "token"}
 
 
 def parse_connection_params(query_string: str) -> dict:
@@ -481,7 +558,7 @@ async def handle_root(request: web.Request) -> web.Response:
                 "connections": pool._connections.get(key, 0),
                 "timezone": proc.timezone,
                 "locale": proc.locale,
-                "proxy": proc.proxy,
+                "proxy": _redact_proxy(proc.proxy),
             }
     return web.json_response({
         "status": "ok",
@@ -528,7 +605,8 @@ async def handle_json_version(request: web.Request) -> web.Response:
     guid = orig_ws.rsplit("/", 1)[-1] if "/devtools/" in orig_ws else ""
 
     scheme = _ws_scheme(request)
-    data["webSocketDebuggerUrl"] = f"{scheme}://{host}/{ws_path}/{guid}"
+    suffix = _token_query_suffix(request)
+    data["webSocketDebuggerUrl"] = f"{scheme}://{host}/{ws_path}/{guid}{suffix}"
     return web.json_response(data)
 
 
@@ -559,6 +637,7 @@ async def handle_json_list(request: web.Request) -> web.Response:
 
     host = _external_host(request)
     scheme = _ws_scheme(request)
+    suffix = _token_query_suffix(request)
     seed_key = params["seed"]
 
     for entry in data:
@@ -566,10 +645,10 @@ async def handle_json_list(request: web.Request) -> web.Response:
             ws_tail = entry["webSocketDebuggerUrl"].split("/devtools/")[-1]
             if seed_key:
                 entry["webSocketDebuggerUrl"] = (
-                    f"{scheme}://{host}/fingerprint/{seed_key}/devtools/{ws_tail}"
+                    f"{scheme}://{host}/fingerprint/{seed_key}/devtools/{ws_tail}{suffix}"
                 )
             else:
-                entry["webSocketDebuggerUrl"] = f"{scheme}://{host}/devtools/{ws_tail}"
+                entry["webSocketDebuggerUrl"] = f"{scheme}://{host}/devtools/{ws_tail}{suffix}"
 
     return web.json_response(data)
 
@@ -763,7 +842,7 @@ def main() -> None:
         default_timezone=config["default_timezone"],
     )
 
-    app = web.Application()
+    app = web.Application(middlewares=[auth_middleware])
     app["pool"] = pool
     app["port"] = config["port"]
 
@@ -790,6 +869,19 @@ def main() -> None:
         "\"http://localhost:%d?fingerprint=<seed>\")",
         port,
     )
+
+    if _configured_auth_token() is not None:
+        logger.info(
+            "Auth enabled: requests must present %s via 'Authorization: Bearer', "
+            "'X-Cloak-Token', or '?token='.",
+            AUTH_TOKEN_ENV,
+        )
+    else:
+        logger.info(
+            "Auth disabled (%s unset). CDP grants full browser control — keep the "
+            "port bound to localhost or set %s before exposing it.",
+            AUTH_TOKEN_ENV, AUTH_TOKEN_ENV,
+        )
 
     in_container = os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
     host = "0.0.0.0" if in_container else "127.0.0.1"
